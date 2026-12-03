@@ -125,6 +125,13 @@ OFFLINE = False
 REMOTE_ISF_URL = None  # 'http://localhost:8000/banners.json'
 """Remote URL to query for a list of ISF addresses"""
 
+FINGERPRINT_CATALOG_URL = None  # 'http://localhost:8000/fingerprints.json'
+"""Remote URL of the kernel fingerprint catalog used by automatic symbol matching.
+
+When unset, :data:`REMOTE_ISF_URL` is used (both the legacy banners.json v1
+format and the fingerprint catalog v2 format are accepted).
+"""
+
 DOWNLOAD_TIMEOUT = 30
 """Length of time (in seconds) to wait for another process to download a resource before using it"""
 

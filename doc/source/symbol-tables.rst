@@ -9,8 +9,9 @@ How Volatility finds symbol tables
 
 All files are stored as JSON data, they can be in pure JSON files as ``.json``, or compressed as ``.json.gz`` or ``.json.xz``.
 Volatility will automatically decompress them on use.  It will also cache their contents (compressed) when used, located
-under the user's home directory, in :file:`.cache/volatility3` or when `XDG_CACHE_HOME` is set in :file:`${XDG_CACHE_HOME}/volatility3`, along with other useful data.  The cache directory currently
-cannot be altered.
+under the user's home directory, in :file:`.cache/volatility3` or when `XDG_CACHE_HOME` is set in :file:`${XDG_CACHE_HOME}/volatility3`, along with other useful data.  The cache directory can be relocated with the
+``--cache-path`` command line option; automatically downloaded symbol tables are stored under
+:file:`<cache-path>/symbols`.
 
 Symbol table JSON files live, by default, under the :file:`volatility3/symbols` directory.  The symbols directory is
 configurable within the framework and can usually be set within the user interface.
@@ -95,3 +96,54 @@ file, the banners must match exactly (down to the compilation date).
   * Copy the `.json` file to the symbols directory into `[symbols directory]/linux`
 
     * For Mac change `linux` to `mac`
+
+Automatic kernel fingerprint matching
+-------------------------------------
+
+In addition to the exact banner identifier cache, Volatility 3 can automatically match a memory image to a symbol table
+from its kernel version fingerprint and download the matching ISF on demand.  The fingerprint is parsed from the Linux
+banner found in the image (for example
+``Linux version 6.8.0-45-generic (...) #45-Ubuntu SMP ... x86_64 GNU/Linux``) and records the kernel release
+(``6.8.0-45-generic``), the numeric version tuple, the architecture and a stable hash of the complete canonical banner.
+
+The matcher is integrated into the standard automagic pipeline (the Linux stackers and the Linux symbol finder), so every
+existing Linux plugin keeps working unchanged.  When a banner is identified, the resolver looks up the fingerprint in the
+following order:
+
+1. the local identifier cache (:file:`identifier.cache`) and the configured symbol directories, including
+   :file:`${CACHE}/volatility3/symbols`;
+2. the remote fingerprint catalog supplied with ``-u/--remote-isf-url`` or ``--fingerprint-catalog-url``
+   (the :envvar:`VOLATILITY3_FINGERPRINT_CATALOG_URL` environment variable is also honoured).
+
+Both the legacy ``banners.json`` version 1 identifier catalog
+(``{"version": 1, "linux": {"<base64 banner>": ["<ISF URL>", ...]}}``) and a fingerprint catalog version 2 are accepted:
+
+.. code-block:: json
+
+   {
+     "version": 2,
+     "linux": [
+       {
+         "banner": "Linux version 6.8.0-45-generic (...) x86_64 GNU/Linux",
+         "release": "6.8.0-45-generic",
+         "arch": "x86_64",
+         "isf": "https://example.org/symbols/linux-6.8.0-45-generic.json"
+       }
+     ]
+   }
+
+Relative ``isf`` URLs are resolved against the catalog URL.  On an exact fingerprint match the ISF is downloaded through
+the normal resource cache, its embedded ``symbols.linux_banner.constant_data`` is decoded and compared byte-for-byte with
+the banner found in the image, and the downloaded ISF is installed under the cache :file:`symbols` directory as a local
+``file://`` URI so that later runs and offline analysis reuse it.
+
+If no exact match validates, Volatility does **not** apply a similar kernel's symbols.  It ranks the available catalog
+entries by release, version and architecture similarity, validates the leading candidates against the image banner and
+then raises a ``SymbolMismatchError`` (when candidates exist) or ``SymbolMatchNotFoundError`` (when none exist).  The
+command line reports the requested fingerprint together with every candidate's score and validation result and exits with
+a non-zero status; a symbol table belonging to a different kernel version is never used.
+
+Network failures while fetching the catalog or an ISF are treated as offline degradation: matching continues with the
+local identifier cache, configured symbol directories, a cached copy of the catalog and previously downloaded ISF
+files.  Pass ``--offline`` to force purely local operation, or use ``-s/--symbol-dirs`` to provide a directory of
+pre-provisioned ISF files.

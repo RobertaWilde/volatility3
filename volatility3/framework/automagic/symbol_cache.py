@@ -6,6 +6,7 @@ import datetime
 import json
 import logging
 import os
+import pathlib
 import sqlite3
 import urllib
 import urllib.parse
@@ -17,7 +18,7 @@ from volatility3 import framework, schemas
 from volatility3.framework import constants, interfaces
 from volatility3.framework.configuration import requirements
 from volatility3.framework.layers import resources
-from volatility3.framework.symbols import intermed
+from volatility3.framework.symbols import fingerprint, intermed
 
 vollog = logging.getLogger(__name__)
 
@@ -256,6 +257,27 @@ class SqliteCache(CacheManagerInterface):
         parsed = urllib.parse.urlparse(url)
         return parsed.scheme in ["file", "jar"]
 
+    @staticmethod
+    def _runtime_cache_symbol_locations() -> List[str]:
+        """Yields file URIs for ISF files in the runtime cache symbol directory.
+
+        :data:`constants.SYMBOL_BASEPATHS` is bound at import time, so a
+        ``--cache-path`` override (or programmatic ``constants.CACHE_PATH``
+        change) can otherwise leave ``<cache>/symbols`` - where the automatic
+        fingerprint matcher installs downloaded ISF files - out of the scan.
+        """
+        cache_symbols = os.path.join(constants.CACHE_PATH, "symbols")
+        if not os.path.isdir(cache_symbols):
+            return []
+        locations = []
+        for root, _dirs, files in os.walk(cache_symbols):
+            for filename in files:
+                if filename.endswith(tuple(constants.ISF_EXTENSIONS)):
+                    locations.append(
+                        pathlib.Path(os.path.join(root, filename)).as_uri()
+                    )
+        return locations
+
     def get_identifier(self, location: str) -> Optional[bytes]:
         results = (
             self._database.cursor()
@@ -265,6 +287,24 @@ class SqliteCache(CacheManagerInterface):
         for row in results:
             return row["identifier"]
         return None
+
+    def add_identifier(
+        self, location: str, operating_system: str, identifier: bytes
+    ) -> None:
+        """Upserts a location/identifier mapping.
+
+        Used by the automatic fingerprint matcher to persist a banner to ISF
+        resolution so the legacy scanner fast paths and later offline runs can
+        reuse it.  ``identifier`` is the canonical banner bytes (as elsewhere in
+        the cache).
+        """
+        self._database.cursor().execute(
+            "INSERT OR REPLACE INTO cache (location, identifier, operating_system, hash,"
+            "stats_base_types, stats_types, stats_enums, stats_symbols, local, cached) "
+            "VALUES (?, ?, ?, NULL, 0, 0, 0, 0, ?, datetime('now'))",
+            (location, identifier, operating_system, self.is_url_local(location)),
+        )
+        self._database.commit()
 
     def get_location_statistics(
         self, location: str
@@ -313,6 +353,7 @@ class SqliteCache(CacheManagerInterface):
                 filename
                 for filename in intermed.IntermediateSymbolTable.file_symbol_url("")
             ]
+            + list(self._runtime_cache_symbol_locations())
         )
         cached_locations = set(self.get_local_locations())
 
@@ -435,28 +476,78 @@ class SqliteCache(CacheManagerInterface):
         # Remote Entries
 
         if not constants.OFFLINE and constants.REMOTE_ISF_URL:
-            progress_callback(0, "Reading remote ISF list")
-            cursor = self._database.cursor()
-            cursor.execute(
-                f"SELECT cached FROM cache WHERE local = 0 and cached < datetime('now', '{self.cache_period}')"
-            )
-            remote_identifiers = RemoteIdentifierFormat(constants.REMOTE_ISF_URL)
-            progress_callback(50, "Reading remote ISF list")
-            for operating_system in constants.OS_CATEGORIES:
-                identifiers = remote_identifiers.process(
-                    {}, operating_system=operating_system
+            try:
+                progress_callback(0, "Reading remote ISF list")
+                cursor = self._database.cursor()
+                cursor.execute(
+                    f"SELECT cached FROM cache WHERE local = 0 and cached < datetime('now', '{self.cache_period}')"
                 )
-                for identifier, location in identifiers:
-                    identifier = identifier.rstrip()
-                    identifier = (
-                        identifier[:-1] if identifier.endswith(b"\x00") else identifier
-                    )  # Linux banners dumped by dwarf2json end with "\x00\n". If not stripped, the banner cannot match.
-                    cursor.execute(
-                        "INSERT OR REPLACE INTO cache(identifier, location, operating_system, local, cached) VALUES (?, ?, ?, ?, datetime('now'))",
-                        (identifier, location, operating_system, False),
+                try:
+                    remote_identifiers = RemoteIdentifierFormat(
+                        constants.REMOTE_ISF_URL
                     )
-            progress_callback(100, "Reading remote ISF list")
-            self._database.commit()
+                    progress_callback(50, "Reading remote ISF list")
+                    for operating_system in constants.OS_CATEGORIES:
+                        identifiers = remote_identifiers.process(
+                            {}, operating_system=operating_system
+                        )
+                        for identifier, location in identifiers:
+                            identifier = identifier.rstrip()
+                            identifier = (
+                                identifier[:-1]
+                                if identifier.endswith(b"\x00")
+                                else identifier
+                            )  # Linux banners dumped by dwarf2json end with "\x00\n". If not stripped, the banner cannot match.
+                            cursor.execute(
+                                "INSERT OR REPLACE INTO cache(identifier, location, operating_system, local, cached) VALUES (?, ?, ?, ?, datetime('now'))",
+                                (identifier, location, operating_system, False),
+                            )
+                except ValueError as version_exc:
+                    # The catalog may be a version-2 kernel fingerprint catalog
+                    # rather than the legacy banners.json identifier list.
+                    vollog.debug(
+                        f"Legacy identifier catalog unsupported ({version_exc}); "
+                        "trying fingerprint catalog format"
+                    )
+                    self._update_remote_fingerprint_catalog(cursor)
+                progress_callback(100, "Reading remote ISF list")
+                self._database.commit()
+            except Exception as exc:  # noqa: BLE001 - remote catalogs are best effort
+                vollog.warning(
+                    f"Could not update remote symbol identifier catalog from "
+                    f"{constants.REMOTE_ISF_URL}: {exc}"
+                )
+
+    def _update_remote_fingerprint_catalog(self, cursor) -> int:
+        """Ingests a version-2 fingerprint catalog into the identifier cache."""
+        data = fingerprint.fetch_json_url(constants.REMOTE_ISF_URL)
+        entries = fingerprint.parse_catalog_data(
+            data, base_url=constants.REMOTE_ISF_URL, source="remote-fingerprint"
+        )
+        count = 0
+        for entry in entries:
+            if not entry.banner:
+                continue
+            if entry.banner.startswith(fingerprint.LINUX_BANNER_PREFIX):
+                operating_system = "linux"
+            elif entry.banner.startswith(b"Darwin Kernel Version "):
+                operating_system = "mac"
+            else:
+                continue
+            cursor.execute(
+                "INSERT OR REPLACE INTO cache(identifier, location, operating_system, local, cached) VALUES (?, ?, ?, ?, datetime('now'))",
+                (
+                    fingerprint.canonical_banner(entry.banner),
+                    entry.location,
+                    operating_system,
+                    False,
+                ),
+            )
+            count += 1
+        vollog.info(
+            f"Indexed {count} fingerprints from remote catalog {constants.REMOTE_ISF_URL}"
+        )
+        return count
 
     def get_identifier_dictionary(
         self, operating_system: Optional[str] = None, local_only: bool = False
@@ -470,6 +561,10 @@ class SqliteCache(CacheManagerInterface):
             additions.append(f"operating_system = '{operating_system}'")
         if additions:
             statement += f" WHERE {' AND '.join(additions)}"
+        # For duplicate identifiers (e.g. a remote catalog entry and a copy
+        # installed in the local symbol cache), let local locations win so
+        # offline runs and the stacker fast paths use the on-disk ISF.
+        statement += " ORDER BY local ASC"
         results = self._database.cursor().execute(statement)
         for row in results:
             if row["identifier"] in output and row["identifier"] and row["location"]:

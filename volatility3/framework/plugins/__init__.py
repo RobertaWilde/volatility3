@@ -57,7 +57,12 @@ def construct_plugin(
             error_string = [x for x in error.format_exception_only()][-1]
             vollog.warning(f"Automagic exception occurred: {error_string[:-1]}")
             vollog.log(constants.LOGLEVEL_V, "".join(error.format(chain=True)))
-        raise exceptions.UnsatisfiedException(unsatisfied)
+        unsatisfied_error = exceptions.UnsatisfiedException(unsatisfied)
+        # Preserve the underlying automagic tracebacks (and any structured
+        # symbol-matching diagnostics) so the CLI can report root causes such
+        # as fingerprint mismatches with their candidate lists.
+        unsatisfied_error.automagic_errors = errors
+        raise unsatisfied_error
 
     constructed = plugin(
         context, plugin_config_path, progress_callback=progress_callback

@@ -235,6 +235,16 @@ class CommandLine:
             type=str,
         )
         parser.add_argument(
+            "--fingerprint-catalog-url",
+            metavar="URL",
+            help=(
+                "URL of the kernel fingerprint catalog used for automatic symbol "
+                "table matching and on-demand downloads (defaults to --remote-isf-url)"
+            ),
+            default=getattr(constants, "FINGERPRINT_CATALOG_URL", None),
+            type=str,
+        )
+        parser.add_argument(
             "--filters",
             help="List of filters to apply to the output (in the form of [+-]columname,pattern[!])",
             default=[],
@@ -292,6 +302,17 @@ class CommandLine:
 
         if partial_args.cache_path:
             constants.CACHE_PATH = partial_args.cache_path
+            os.makedirs(constants.CACHE_PATH, exist_ok=True)
+            # The fingerprint matcher installs downloaded ISF files under
+            # <cache>/symbols; make sure the runtime symbol search/cache scan
+            # covers it even when --cache-path overrides the default location
+            # after the symbol package path was bound at import time.
+            cache_symbols_path = os.path.join(constants.CACHE_PATH, "symbols")
+            os.makedirs(cache_symbols_path, exist_ok=True)
+            if cache_symbols_path not in constants.SYMBOL_BASEPATHS:
+                constants.SYMBOL_BASEPATHS.insert(0, cache_symbols_path)
+            if cache_symbols_path not in volatility3.symbols.__path__:
+                volatility3.symbols.__path__.insert(0, cache_symbols_path)
 
         vollog.info(f"Volatility plugins path: {volatility3.plugins.__path__}")
         vollog.info(f"Volatility symbols path: {volatility3.symbols.__path__}")
@@ -311,6 +332,10 @@ class CommandLine:
             constants.OFFLINE = partial_args.offline
         elif partial_args.remote_isf_url:
             constants.REMOTE_ISF_URL = partial_args.remote_isf_url
+
+        fingerprint_catalog_url = getattr(partial_args, "fingerprint_catalog_url", None)
+        if fingerprint_catalog_url:
+            constants.FINGERPRINT_CATALOG_URL = fingerprint_catalog_url
 
         # Do the initialization
         ctx = contexts.Context()  # Construct a blank context
@@ -633,6 +658,19 @@ class CommandLine:
                 "A plugin requesting a bad symbol",
                 "A plugin requesting a symbol from the wrong table",
             ]
+        elif hasattr(excp, "candidate_report"):
+            general = (
+                "Volatility could not automatically match a symbol table for the "
+                "kernel fingerprint found in the image:"
+            )
+            detail = f"{excp}"
+            caused_by = [
+                "No ISF with the exact kernel version/banner fingerprint is available "
+                "(check the candidate list above)",
+                "Provide the matching symbol table with -s/--symbol-dirs or a catalog "
+                "with -u/--fingerprint-catalog-url",
+                "A different kernel version's symbol table was deliberately NOT applied",
+            ]
         elif isinstance(excp, exceptions.SymbolSpaceError):
             general = "Volatility experienced an issue related to a symbol table:"
             detail = f"{excp}"
@@ -711,6 +749,44 @@ class CommandLine:
                 "\tThe symbol file is under the correct directory or zip file\n"
                 "\tThe symbol file is named appropriately or contains the correct banner\n"
             )
+        self.print_automagic_diagnostics(excp)
+
+    @staticmethod
+    def print_automagic_diagnostics(excp) -> None:
+        """Prints structured diagnostics carried by automagic failures.
+
+        The fingerprint matcher raises :class:`SymbolResolutionError` with the
+        sought kernel fingerprint and ranked/validated candidates; without this
+        the user would only see a generic unsatisfied-requirement message.
+        """
+        diagnostics = []
+        seen_reports = set()
+        for traceback_error in getattr(excp, "automagic_errors", []) or []:
+            exc_value = getattr(traceback_error, "exc_value", None)
+            report = getattr(exc_value, "candidate_report", None)
+            if callable(report):
+                message = str(exc_value)
+                if message not in seen_reports:
+                    seen_reports.add(message)
+                    diagnostics.append(message)
+            elif exc_value is not None:
+                exception_lines = [
+                    line
+                    for line in traceback_error.format_exception_only()
+                    if line.strip()
+                ]
+                if exception_lines:
+                    message = exception_lines[-1].rstrip()
+                    if message not in seen_reports:
+                        seen_reports.add(message)
+                        diagnostics.append(message)
+        if diagnostics:
+            sys.stderr.write(
+                "\nSymbol table automatic matching failed:\n"
+                + "\n".join(diagnostics)
+                + "\n"
+            )
+            sys.stderr.flush()
 
     def populate_config(
         self,

@@ -9,7 +9,7 @@ from volatility3.framework import constants, interfaces
 from volatility3.framework.automagic import symbol_cache, symbol_finder
 from volatility3.framework.configuration import requirements
 from volatility3.framework.layers import intel, scanners
-from volatility3.framework.symbols import linux
+from volatility3.framework.symbols import fingerprint, linux
 
 vollog = logging.getLogger(__name__)
 
@@ -28,89 +28,150 @@ class LinuxIntelStacker(interfaces.automagic.StackerLayerInterface):
         """Attempts to identify linux within this layer."""
         # Bail out by default unless we can stack properly
         layer = context.layers[layer_name]
-        join = interfaces.configuration.path_join
 
         # Never stack on top of an intel layer
         # FIXME: Find a way to improve this check
         if isinstance(layer, intel.Intel):
             return None
 
-        linux_banners = symbol_cache.load_cache_manager().get_identifier_dictionary(
-            operating_system="linux"
-        )
-        # If we have no banners, don't bother scanning
+        try:
+            linux_banners = symbol_cache.load_cache_manager().get_identifier_dictionary(
+                operating_system="linux"
+            )
+        except (ValueError, OSError) as exc:
+            vollog.debug(f"Linux identifier cache unavailable: {exc}")
+            linux_banners = {}
+        # The cached dictionary is only the fast path; when it has no banners
+        # the fingerprint matcher below scans for kernel banners directly and
+        # resolves them via local/remote catalogs.
         if not linux_banners:
             vollog.info(
                 "No Linux banners found - if this is a linux plugin, please check your symbol files location"
             )
-            return None
 
-        mss = scanners.MultiStringScanner([x for x in linux_banners if x is not None])
-        for _, banner in layer.scan(
-            context=context, scanner=mss, progress_callback=progress_callback
-        ):
-            dtb = None
-            vollog.debug(f"Identified banner: {repr(banner)}")
+        if linux_banners:
+            mss = scanners.MultiStringScanner(
+                [x for x in linux_banners if x is not None]
+            )
+            for _, banner in layer.scan(
+                context=context, scanner=mss, progress_callback=progress_callback
+            ):
+                vollog.debug(f"Identified banner: {repr(banner)}")
 
-            isf_path = linux_banners.get(banner, None)
-            if isf_path:
-                table_name = context.symbol_space.free_table_name("LintelStacker")
-                table = linux.LinuxKernelIntermedSymbols(
-                    context,
-                    "temporary." + table_name,
-                    name=table_name,
-                    isf_url=isf_path,
-                )
-                context.symbol_space.append(table)
+                isf_path = linux_banners.get(banner, None)
+                if isf_path:
+                    new_layer = cls._build_intel_layer_for_banner(
+                        context,
+                        layer_name,
+                        banner,
+                        isf_path,
+                        progress_callback,
+                    )
+                    if new_layer is not None:
+                        return new_layer
 
-                kaslr_shift, aslr_shift = cls.find_aslr(
-                    context,
-                    table_name,
-                    layer_name,
-                    progress_callback=progress_callback,
-                )
+        # Fingerprint-based fallback: banners absent from the prebuilt
+        # identifier cache (new kernels, private builds, on-demand catalogs)
+        # are parsed into a kernel fingerprint, matched against local/remote
+        # catalogs and strictly validated before use.
+        try:
+            from volatility3.framework.automagic import symbol_matcher
 
-                if "init_top_pgt" in table.symbols:
-                    layer_class = intel.LinuxIntel32e
-                    dtb_symbol_name = "init_top_pgt"
-                elif "init_level4_pgt" in table.symbols:
-                    layer_class = intel.LinuxIntel32e
-                    dtb_symbol_name = "init_level4_pgt"
-                elif "pkmap_count" in table.symbols and table.get_symbol(
-                    "pkmap_count"
-                ).type.count in (512, 2048):
-                    layer_class = intel.LinuxIntelPAE
-                    dtb_symbol_name = "swapper_pg_dir"
-                else:
-                    layer_class = intel.LinuxIntel
-                    dtb_symbol_name = "swapper_pg_dir"
+            resolved = symbol_matcher.resolve_linux_banner_for_stacker(
+                context, layer_name, progress_callback
+            )
+        except fingerprint.SymbolResolutionError as exc:
+            vollog.warning(
+                "Linux kernel fingerprint matching failed: %s",
+                exc.candidate_report().splitlines()[0]
+                if exc.candidate_report()
+                else exc,
+            )
+            vollog.log(constants.LOGLEVEL_VV, "%s", exc.candidate_report())
+            raise
+        if resolved is not None:
+            banner, isf_path, _match = resolved
+            new_layer = cls._build_intel_layer_for_banner(
+                context,
+                layer_name,
+                banner,
+                isf_path,
+                progress_callback,
+            )
+            if new_layer is not None:
+                return new_layer
 
-                dtb = cls.virtual_to_physical_address(
-                    table.get_symbol(dtb_symbol_name).address + kaslr_shift
-                )
-
-                # Build the new layer
-                new_layer_name = context.layers.free_layer_name("IntelLayer")
-                config_path = join("IntelHelper", new_layer_name)
-                context.config[join(config_path, "memory_layer")] = layer_name
-                context.config[join(config_path, "page_map_offset")] = dtb
-                context.config[
-                    join(config_path, LinuxSymbolFinder.banner_config_key)
-                ] = str(banner, "latin-1")
-
-                layer = layer_class(
-                    context,
-                    config_path=config_path,
-                    name=new_layer_name,
-                    metadata={"os": "Linux"},
-                )
-                layer.config["kernel_virtual_offset"] = aslr_shift
-
-            if layer and dtb:
-                vollog.debug(f"DTB was found at: 0x{dtb:0x}")
-                return layer
         vollog.debug("No suitable linux banner could be matched")
         return None
+
+    @classmethod
+    def _build_intel_layer_for_banner(
+        cls,
+        context: interfaces.context.ContextInterface,
+        layer_name: str,
+        banner: bytes,
+        isf_path: str,
+        progress_callback: constants.ProgressCallback = None,
+    ) -> Optional[interfaces.layers.DataLayerInterface]:
+        """Constructs the temporary kernel symbol table, resolves the DTB/ASLR
+        shifts and builds the Intel layer for one banner/ISF pair.
+
+        Returns the new Intel layer, or ``None`` if the layer could not be built.
+        """
+        join = interfaces.configuration.path_join
+        table_name = context.symbol_space.free_table_name("LintelStacker")
+        table = linux.LinuxKernelIntermedSymbols(
+            context,
+            "temporary." + table_name,
+            name=table_name,
+            isf_url=isf_path,
+        )
+        context.symbol_space.append(table)
+
+        kaslr_shift, aslr_shift = cls.find_aslr(
+            context,
+            table_name,
+            layer_name,
+            progress_callback=progress_callback,
+        )
+
+        if "init_top_pgt" in table.symbols:
+            layer_class = intel.LinuxIntel32e
+            dtb_symbol_name = "init_top_pgt"
+        elif "init_level4_pgt" in table.symbols:
+            layer_class = intel.LinuxIntel32e
+            dtb_symbol_name = "init_level4_pgt"
+        elif "pkmap_count" in table.symbols and table.get_symbol(
+            "pkmap_count"
+        ).type.count in (512, 2048):
+            layer_class = intel.LinuxIntelPAE
+            dtb_symbol_name = "swapper_pg_dir"
+        else:
+            layer_class = intel.LinuxIntel
+            dtb_symbol_name = "swapper_pg_dir"
+
+        dtb = cls.virtual_to_physical_address(
+            table.get_symbol(dtb_symbol_name).address + kaslr_shift
+        )
+
+        # Build the new layer
+        new_layer_name = context.layers.free_layer_name("IntelLayer")
+        config_path = join("IntelHelper", new_layer_name)
+        context.config[join(config_path, "memory_layer")] = layer_name
+        context.config[join(config_path, "page_map_offset")] = dtb
+        context.config[join(config_path, LinuxSymbolFinder.banner_config_key)] = str(
+            banner, "latin-1"
+        )
+
+        new_layer = layer_class(
+            context,
+            config_path=config_path,
+            name=new_layer_name,
+            metadata={"os": "Linux"},
+        )
+        new_layer.config["kernel_virtual_offset"] = aslr_shift
+        vollog.debug(f"DTB was found at: 0x{dtb:0x}")
+        return new_layer
 
     @classmethod
     def find_aslr(
@@ -217,6 +278,40 @@ class LinuxSymbolFinder(symbol_finder.SymbolFinder):
     @classmethod
     def find_aslr(cls, *args):
         return LinuxIntelStacker.find_aslr(*args)[1]
+
+    def _fingerprint_fallback(
+        self,
+        context: interfaces.context.ContextInterface,
+        config_path: str,
+        requirement: interfaces.configuration.ConstructableRequirementInterface,
+        layer_name: str,
+        progress_callback: constants.ProgressCallback = None,
+    ) -> None:
+        """Resolves banners absent from the identifier cache via the
+        kernel fingerprint catalog, with strict ISF validation."""
+        from volatility3.framework.automagic import symbol_matcher
+
+        layer = context.layers[layer_name]
+        scan_layer_name = layer_name
+        if isinstance(layer, intel.Intel):
+            scan_layer_name = layer.config.get("memory_layer", layer_name)
+            layer = context.layers[scan_layer_name]
+
+        result = symbol_matcher.find_and_resolve(
+            context,
+            scan_layer_name,
+            symbol_matcher.get_shared_resolver(),
+            progress_callback,
+        )
+        if result is not None and result.matched and result.location is not None:
+            self._configure_and_construct(
+                context,
+                config_path,
+                requirement,
+                layer,
+                result.fingerprint.banner,
+                result.location,
+            )
 
 
 class LinuxIntelVMCOREINFOStacker(interfaces.automagic.StackerLayerInterface):

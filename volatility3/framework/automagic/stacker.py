@@ -234,6 +234,14 @@ class LayerStacker(interfaces.automagic.AutomagicInterface):
                         f"Exception during stacking: {str(excp)}",
                     )
                     vollog.log(constants.LOGLEVEL_VVVV, "\n".join(fulltrace))
+                    # Fingerprint matching failures are deliberate, user-facing
+                    # hard errors (mismatched/unknown kernel): propagate them so
+                    # the automagic runner records the candidate report instead
+                    # of silently treating the image as unstackable.
+                    from volatility3.framework.symbols import fingerprint
+
+                    if isinstance(excp, fingerprint.SymbolResolutionError):
+                        raise
             else:
                 stacked = False
             if new_layer and stacker_cls:
