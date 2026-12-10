@@ -1,0 +1,42 @@
+hidden process detector verification
+2026-12-10T04:53:43Z
+\n[ruff check]
+All checks passed!
+\n[ruff format check]
+2 files already formatted
+\n[pytest]
+/home/dev/venv/lib/python3.14/site-packages/pytest_asyncio/plugin.py:306: PytestDeprecationWarning: The configuration option "asyncio_default_fixture_loop_scope" is unset.
+The event loop scope for asynchronous fixtures will default to the fixture scope. Future versions of pytest-asyncio will default the loop scope for asynchronous fixtures to "function" scope. Set the default fixture loop scope explicitly in order to avoid unexpected behavior in the future. Valid fixture loop scopes are: "function", "class", "module", "package", "session". Set it to "fixture-scope" to keep the current behavior.
+
+  warnings.warn(PytestDeprecationWarning(_DEFAULT_FIXTURE_LOOP_SCOPE_UNSET))
+============================= test session starts ==============================
+platform linux -- Python 3.14.4, pytest-9.2.0, pluggy-1.7.0 -- /home/dev/venv/bin/python
+hypothesis profile 'default'
+benchmark: 5.3.1 (defaults: timer=time.perf_counter disable_gc=False min_rounds=5 min_time=0.000005 max_time=1.0 calibration_precision=10 warmup=False warmup_iterations=100000)
+rootdir: /home/dev/feedback/uid76691
+configfile: pyproject.toml
+plugins: hypothesis-6.155.0, timeout-2.4.0, asyncio-1.5.0, typeguard-4.6.1, mock-3.17.0, platformdirs-4.14.8, cov-7.1.0, socket-0.8.1, benchmark-5.3.1, xdist-3.8.0, anyio-4.16.0
+asyncio: mode=Mode.STRICT, debug=False, asyncio_default_fixture_loop_scope=None, asyncio_default_test_loop_scope=function
+collecting ... collected 13 items
+
+test/plugins/linux/test_hidden_process_detector.py::test_four_object_classes_are_classified_correctly PASSED [  7%]
+test/plugins/linux/test_hidden_process_detector.py::test_identity_contradiction_classifies_spoofed_process_as_forged PASSED [ 15%]
+test/plugins/linux/test_hidden_process_detector.py::test_kernel_thread_impersonation_with_user_mm_is_forged PASSED [ 23%]
+test/plugins/linux/test_hidden_process_detector.py::test_scan_buffer_has_hard_cap_and_reads_are_bounds_checked PASSED [ 30%]
+test/plugins/linux/test_hidden_process_detector.py::test_truncated_image_and_broken_reader_fail_closed_without_raising PASSED [ 38%]
+test/plugins/linux/test_hidden_process_detector.py::test_unreadable_reader_is_isolated_per_window PASSED [ 46%]
+test/plugins/linux/test_hidden_process_detector.py::test_missing_symbols_make_report_unverifiable_not_crash PASSED [ 53%]
+test/plugins/linux/test_hidden_process_detector.py::test_tampered_task_chain_cycle_is_contained PASSED [ 61%]
+test/plugins/linux/test_hidden_process_detector.py::test_multithreaded_scan_is_deterministic_and_race_free PASSED [ 69%]
+test/plugins/linux/test_hidden_process_detector.py::test_scan_overhead_is_within_1_2x_of_existing_multistring_scanner PASSED [ 76%]
+test/plugins/linux/test_hidden_process_detector.py::test_scan_overhead_against_real_psscan_implementation PASSED [ 84%]
+test/plugins/linux/test_hidden_process_detector.py::test_detect_context_bridges_chain_scan_and_plugin_rows PASSED [ 92%]
+test/plugins/linux/test_hidden_process_detector.py::test_plugin_is_registered_with_forensic_cli_requirements PASSED [100%]
+
+============================== 13 passed in 1.51s ==============================
+\n[framework code analysis]
+WARNING: Failed to import volatility3.plugins.yarascan: No module named 'yara'
+WARNING  __main__    : Failed to import volatility3.plugins.yarascan: No module named 'yara'
+All configurable classes passed validation!
+\n[git diff check]
+git_diff_check_ok

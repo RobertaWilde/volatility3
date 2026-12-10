@@ -1,0 +1,17 @@
+{
+  "root": "/home/dev/feedback/uid76691",
+  "B": "/home/dev/feedback/uid76691",
+  "sha": "594be620379fede929cea0758fe256132728a3e4",
+  "wslDistro": "Ubuntu-26.04",
+  "source": {
+    "owner": "volatilityfoundation",
+    "repo": "volatility3",
+    "sha": "594be620379fede929cea0758fe256132728a3e4"
+  },
+  "fork": {
+    "owner": "RobertaWilde",
+    "repo": "volatility3",
+    "cloneUrl": "https://github.com/RobertaWilde/volatility3.git"
+  },
+  "at": "2026-12-10T04:07:01.869Z"
+}
