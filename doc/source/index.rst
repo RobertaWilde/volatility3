@@ -14,6 +14,7 @@ Below is the main documentation regarding volatility 3:
 
     basics
     development
+    forensics_collection
     symbol-tables
     vol2to3
     volshell

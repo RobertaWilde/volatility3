@@ -67,6 +67,7 @@ issues = "https://github.com/volatilityfoundation/volatility3/issues"
 [project.scripts]
 vol = "volatility3.cli:main"
 volshell = "volatility3.cli.volshell:main"
+vol-evidence = "volatility3.framework.forensics.cli:main"
 
 [tool.setuptools.dynamic]
 version = { attr = "volatility3.framework.constants._version.PACKAGE_VERSION" }
